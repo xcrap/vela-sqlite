@@ -3,9 +3,9 @@
 
 #include "rows.h"
 
-// SQL mode is selected at compile time. The three modes share binding,
+// SQL mode is selected at compile time. All modes share binding,
 // lifetime and JSON checks. Only batch allows multiple prepared statements.
-enum { VX_EXEC, VX_QUERY, VX_BATCH };
+enum { VX_EXEC, VX_QUERY, VX_BATCH, VX_SCAN };
 
 vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b,
                  const char *c, const char *d, uint64_t mode) {
@@ -13,7 +13,10 @@ vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b
     int count = 0, used = 0;
     while (count < 4 && args[count]) count++;
     if (!*path) return vx_error("expected SQLite database path");
-    int flags = mode == VX_QUERY ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+    int scan = mode == VX_SCAN;
+    int query = mode == VX_QUERY || scan;
+    int flags = query ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+    if (scan) flags |= SQLITE_OPEN_PRIVATECACHE;
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
     vx_sql_output out = {0};
@@ -26,6 +29,12 @@ vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b
     // can access its handle or statements, even in a multi-worker server.
     if (sqlite3_open_v2(path, &db, flags | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) goto sql_error;
     sqlite3_busy_timeout(db, 2000);
+    // A one-pass scan rarely reuses pages. Bound cache churn without mapping
+    // the file or changing SQLite locking. URI filenames may explicitly ask
+    // for shared caching, so never tune the pager for those connections.
+    if (scan && strncmp(path, "file:", 5) != 0 &&
+        sqlite3_exec(db, "PRAGMA main.cache_size=-64", NULL, NULL, NULL) != SQLITE_OK)
+        goto sql_error;
     do {
         // SQLite locates statement boundaries, including quoted semicolons
         // and trigger bodies. Never substitute parameter text into SQL.
@@ -45,7 +54,7 @@ vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b
                 goto sql_error;
         }
         int columns = sqlite3_column_count(stmt);
-        if (mode == VX_QUERY || (mode == VX_BATCH && columns)) {
+        if (query || (mode == VX_BATCH && columns)) {
             if (*tail || !sqlite3_stmt_readonly(stmt) || !columns) {
                 result = vx_error("expected a final read-only query"); goto done;
             }

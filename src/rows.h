@@ -27,13 +27,16 @@ static void vx_sql_free_keys(vx_sql_keys *keys) {
 // vectors and a bounded tail. All other fields use the checked encoder.
 static int vx_sql_plain(const char *text, size_t n) {
     const uint8_t *p = (const uint8_t *)text;
-    while (n >= 16) {
-        uint8x16_t bytes = vld1q_u8(p);
+    while (n >= 8) {
+        // For a short field the first and last eight bytes overlap.
+        // Checking both covers every byte without a speculative tail read.
+        uint8x16_t bytes = n >= 16 ? vld1q_u8(p)
+            : vcombine_u8(vld1_u8(p), vld1_u8(p + n - 8));
         uint8x16_t unsafe = vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('"')),
                                      vceqq_u8(bytes, vdupq_n_u8('\\')));
-        // Unsigned subtraction sends 0..31 above the accepted range.
         uint8x16_t range = vsubq_u8(bytes, vdupq_n_u8(32));
         if (vmaxvq_u8(vorrq_u8(range, unsafe)) > 95) return 0;
+        if (n <= 16) return 1;
         p += 16;
         n -= 16;
     }

@@ -10,6 +10,47 @@ from native_case import NativeCase, VELA
 
 
 class SQLite(NativeCase):
+    def test_scan_is_read_only_and_connection_local(self):
+        exe = self.build('''
+import sqlite
+fn main() {
+    path = arg(1)
+    first = sqlite.query(path, "PRAGMA cache_size")?
+    sql = "select count(*) as n, sum(n) as total from t where n >= ? and n < ?"
+    rows = sqlite.scan(path, sql, "5", "70005")?
+    ordinary = sqlite.query(path, sql, "5", "70005")?
+    print(rows)
+    print(rows == ordinary)
+    write = sqlite.scan(path, "delete from t")
+    many = sqlite.scan(path, "select 1; select 2")
+    unbound = sqlite.scan(path, "select ?")
+    unused = sqlite.scan(path, "select 1", "extra")
+    bad = sqlite.scan(path, "select cast(x'ff' as text)")
+    missing = sqlite.scan("missing.db", "select 1")
+    print(write.ok || many.ok || unbound.ok || unused.ok || bad.ok || missing.ok)
+    print(sqlite.scan(path, "PRAGMA main.cache_size")?)
+    print(first == sqlite.query(path, "PRAGMA cache_size")?)
+    print(sqlite.scan(path, "select * from t where 0")?)
+}
+''')
+        path = self.base / "scan.sqlite"
+        with sqlite3.connect(path) as writer:
+            writer.execute("create table t(n integer)")
+            writer.executemany("insert into t values (?)", ((i,) for i in range(70010)))
+            writer.commit()
+            for extra in (0, 1):
+                if extra:
+                    # Keep the writer open so the new row still lives in the WAL.
+                    writer.execute("PRAGMA journal_mode=WAL")
+                    writer.execute("insert into t values (8)")
+                    writer.commit()
+                expected = dict(n=70000 + extra, total=sum(range(5, 70005)) + extra * 8)
+                lines = self.run_cmd(exe, path).stdout.splitlines()
+                self.assertEqual(json.loads(lines[0]), [expected])
+                self.assertEqual(lines[1:], ["true", "false", '[{"cache_size":-64}]', "true", "[]"])
+                self.assertFalse((self.base / "missing.db").exists())
+        writer.close()
+
     def test_result_json_bytes(self):
         exe = self.build('''
 import sqlite
@@ -37,13 +78,23 @@ import sqlite
 fn main() { print(sqlite.query(":memory:", arg(1), arg(2))?) }
 ''')
         # Cross full vector boundaries and the 64-byte inline key threshold.
-        for n in (0, 15, 16, 17, 31, 32, 60, 61, 1024):
+        for n in (0, 7, 8, 9, 12, 14, 15, 16, 17, 24, 31, 32, 60, 61, 1024):
             key = "a" * n
             for suffix in ("", '"', '\\', '🍇'):
                 value = key + suffix + "x" * 17
                 sql = 'select ? as "' + key + '"'
                 expected = json.dumps([{key: value}], ensure_ascii=False, separators=(",", ":"))
                 self.assertEqual(self.run_cmd(exe, sql, value).stdout, expected + "\n")
+
+    def test_short_overlapping_loads(self):
+        exe = self.build('''
+import sqlite
+fn main() { print(sqlite.query(":memory:", "select ? as value", arg(1))?) }
+''')
+        for n in range(8, 16):
+            for i in (0, 7, 8, n - 1):
+                value = "x" * min(i, n - 1) + '"' + "z" * max(0, n - i - 1)
+                self.assertEqual(json.loads(self.run_cmd(exe, value).stdout), [{"value": value}])
 
     def test_result_growth(self):
         exe = self.build('''
@@ -100,7 +151,16 @@ int limited_open(const char *file, sqlite3 **db, int flags, const char *vfs) {
     return rc;
 }
 ''')
-        self.run_cmd("clang", "query.s", "limit.c", "-lsqlite3", "-o", "query")
+        if sys.platform == "linux":
+            # The ELF assembly leaves the C runtime for the link step.
+            # Redirect only its call, keeping the real open in limit.c.
+            core = VELA.parent / "packages/vela/src/core.c"
+            self.run_cmd("cc", "-O3", "-fPIE", "-ffunction-sections", "-fdata-sections",
+                         "-DVX_dbserver", "-Dsqlite3_open_v2=limited_open", "-c", core, "-o", "core.o")
+            self.run_cmd("cc", "-pie", "-Wl,--gc-sections", "query.s", "core.o", "limit.c",
+                         "-lsqlite3", "-o", "query")
+        else:
+            self.run_cmd("clang", "query.s", "limit.c", "-lsqlite3", "-o", "query")
         for value in ["x" * 117, "x" * 118, "x" * 119, '"'*58 + "x", '"'*59]:
             body = json.dumps([{"v": value}], separators=(",", ":"))
             expected = "true\n" + body + "\n" if len(body) < 128 else "false\n\n"

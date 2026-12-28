@@ -13,6 +13,21 @@ fn main() {
 
 Use unique column aliases and JSON-compatible values. Blobs and nonfinite numbers are rejected. Consecutive calls do not share a transaction or an in-memory database.
 
+## One-pass reads
+
+Use `sqlite.scan` for aggregate queries or sequential reads that touch many pages once. It accepts the same parameters as `sqlite.query`, opens an existing database read-only, and returns a checked JSON array. The entire result still occupies memory. A scan does not stream rows.
+
+```vela
+import sqlite
+
+fn main() {
+    sql = "select count(*) as entries, sum(cents) as total from ledger where cents >= ?"
+    print(sqlite.scan(arg(1), sql, "100")?)
+}
+```
+
+For ordinary paths the adapter requests a private page cache and sets `PRAGMA main.cache_size=-64` on that connection only. This asks SQLite for approximately 64 KiB of data pages. SQLite remains responsible for page reads, locking and consistency. The hint is skipped for `file:` URI names because they can request a shared cache. Use `query` for joins, index probes or other reads likely to benefit from cached pages. Its cache settings are unchanged.
+
 ## Multiple statements on one connection
 
 ```vela
@@ -28,8 +43,10 @@ fn main() {
 
 SQLite's usual autocommit rules apply. If a later statement fails, earlier committed changes persist. For atomic writes, include `BEGIN` and `COMMIT` in the script. A transaction left open at exit is rolled back and reported as an error. See [the expense app](../../apps/vela-expenses/README.md). Run `python3 packages/vela-sqlite/tests/sqlite_api.py` from the workspace root.
 
-## Query encoding in 0.5
+## Query encoding
 
 The [row encoder](src/rows.h) escapes each column name once after the first row arrives. Common schemas keep the keys on the stack. The [output buffer](src/output.h) grows as needed and becomes the returned Vela string. It includes the trailing NUL in SQLite's length limit. Integers and text go directly into this buffer when space permits. ASCII names and fields without control bytes, quotes or backslashes can be copied directly after one scan. The general encoder handles Unicode and escaped fields in bounded chunks when needed. The query validates every text field and discards the entire response if any row contains malformed UTF-8, NUL, a blob or a nonfinite number.
 
 Each synchronous call creates its own connection and closes it before returning. It uses `SQLITE_OPEN_NOMUTEX` because its handles and statements are private to the calling thread. SQLite still coordinates access to the database file across connections and worker processes.
+
+For fields of eight to fifteen bytes, the [row encoder](src/rows.h) checks the first and last eight bytes together. Overlapping the reads covers every byte without reading past a field boundary. Quotes, escapes, control characters and non-ASCII text still go through validation and JSON escaping.
