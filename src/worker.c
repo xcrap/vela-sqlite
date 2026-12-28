@@ -1,9 +1,11 @@
 #include <sqlite3.h>
+#include "worker_pool.h"
 
 // Called once by the standalone Web worker, before SQLite or any worker
 // threads start. The process owns the storage for its entire lifetime.
 // Only the memory slots survive a close. SQLite owns the pages and locks.
 void vx_ext_setupWorkerPages(void) {
+    setup_worker_pool();
     // Allow room for SQLite's page header on a typical 4 KiB database.
     // Larger pages and allocations beyond the pool use SQLite's heap.
     enum { SLOT_SIZE = 4096 + 512, SLOTS = 16 };

@@ -17,6 +17,12 @@ class SQLite(NativeCase):
         self.run_cmd("./pages")
         self.run_cmd("./pages", "initialized")
 
+    def test_worker_small_allocations(self):
+        tests = Path(__file__).resolve().parent
+        self.run_cmd("cc", "-O2", tests.parent / "src/worker.c", tests / "worker_pool.c",
+                     "-pthread", "-lsqlite3", "-o", "memory")
+        self.run_cmd("./memory")
+
     def test_scan_is_read_only_and_connection_local(self):
         exe = self.build('''
 import sqlite

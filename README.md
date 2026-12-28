@@ -52,3 +52,9 @@ Each synchronous call creates its own connection and closes it before returning.
 For fields of eight to fifteen bytes, the [row encoder](src/rows.h) checks the first and last eight bytes together. Overlapping the reads covers every byte without reading past a field boundary. Quotes, escapes, control characters and non-ASCII text still go through validation and JSON escaping.
 
 The [output buffer](src/output.h) copies short keys, numbers and plain text of 4 to 32 bytes using two fixed-width copies. The copies may overlap but stay inside the field and the reserved output space. Other sizes use ordinary `memcpy`.
+
+## Native Web workers
+
+At startup the standalone [notebook worker](../vela-web/native/README.md) offers the system SQLite library 16 reusable page slots (72 KiB) and [256 small allocation slots](src/worker_pool.h) of 128 bytes each (32 KiB). Each worker reserves 104 KiB across these two pools. SQLite also gets a 32 KiB lookaside hint per connection. The worker keeps the normal system allocator for larger objects and when all slots are in use. Each small request is rounded up to a full slot for accounting. Setup preserves SQLite’s memory limits and threading mode and leaves an already initialized library alone.
+
+The pools retain storage only. Every request still opens the database, prepares and executes its statements, and releases all handles. The application cannot reuse a previous response or an old view of the database. Ordinary CLI programs and the concurrent transport keep their default allocator.
