@@ -17,6 +17,43 @@ class SQLite(NativeCase):
         self.run_cmd("./pages")
         self.run_cmd("./pages", "initialized")
 
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin worker path adapter")
+    def test_worker_paths(self):
+        tests = Path(__file__).resolve().parent
+        self.run_cmd("cc", "-O2", tests.parent / "src/worker.c", tests / "worker_paths.c",
+                     "-pthread", "-lsqlite3", "-o", "paths")
+        self.run_cmd("./paths")
+        self.run_cmd("./paths", "fallback")
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin worker path adapter")
+    def test_linked_worker_query(self):
+        # Exercise the exact assembly + C link used by the native worker.
+        # A C-only open can pass even when generated code calls the fallback.
+        src = Path(__file__).resolve().parents[1] / "src"
+        db = self.base / "notes.sqlite"
+        writer = sqlite3.connect(db)
+        writer.execute("CREATE TABLE notes (id INTEGER)")
+        writer.close()
+        (self.base / "main.vel").write_text("""
+import sqlite
+extern fn setupWorkerPages()
+extern fn sawOpen() -> u64
+fn main() {
+    setupWorkerPages()
+    print(sawOpen())
+    print(sqlite.query(arg(1), "select id from notes")?)
+    print(sawOpen())
+}
+""")
+        (self.base / "probe.c").write_text("""
+#include "worker.c"
+uint64_t vx_ext_sawOpen(void) { return previous_path.input[0] != 0; }
+""")
+        self.run_cmd(VELA, "asm", "main.vel", "-o", "main.s")
+        self.run_cmd("cc", "-O3", "-mcpu=native", "-I", src, "main.s", "probe.c",
+                     "-lsqlite3", "-o", "linked")
+        self.assertEqual(self.run_cmd("./linked", db).stdout, "0\n[]\n1\n")
+
     def test_worker_small_allocations(self):
         tests = Path(__file__).resolve().parent
         self.run_cmd("cc", "-O2", tests.parent / "src/worker.c", tests / "worker_pool.c",

@@ -55,6 +55,14 @@ The [output buffer](src/output.h) copies short keys, numbers and plain text of 4
 
 ## Native Web workers
 
-At startup the standalone [notebook worker](../vela-web/native/README.md) offers the system SQLite library 16 reusable page slots (72 KiB) and [256 small allocation slots](src/worker_pool.h) of 128 bytes each (32 KiB). Each worker reserves 104 KiB across these two pools. SQLite also gets a 32 KiB lookaside hint per connection. The worker keeps the normal system allocator for larger objects and when all slots are in use. Each small request is rounded up to a full slot for accounting. Setup preserves SQLite’s memory limits and threading mode and leaves an already initialized library alone.
+At startup the standalone [notebook worker](../vela-web/native/README.md) offers the system SQLite library 16 reusable page slots (72 KiB). The [worker allocator](src/worker_pool.h) also provides 256 slots of 128 bytes, 8 slots of 256 bytes, 6 slots of 4 KiB and one slot of 8 KiB for allocations the size of the connection lookaside hint. Total reserved storage is 138 KiB per process, or 4.31 MiB across 32 workers, plus bookkeeping.
+
+Blocks of 4 KiB cover requests between 1 KiB and 4 KiB. Other sizes outside the pools and requests that exceed the available slots use the original allocator. SQLite charges the full slot size for pooled allocations when accounting is enabled. Setup preserves SQLite’s memory limits and threading mode and leaves an already initialized library alone.
 
 The pools retain storage only. Every request still opens the database, prepares and executes its statements, and releases all handles. The application cannot reuse a previous response or an old view of the database. Ordinary CLI programs and the concurrent transport keep their default allocator.
+
+### Read-only paths on macOS
+
+The standalone worker links a [Darwin adapter](src/worker_paths.h) for ordinary read-only queries with absolute filenames. It remembers one filename and its SQLite resolution per thread. Before using that resolution again, it asks the kernel for the current full path and file attributes. Only a regular file with one link and a matching full path qualifies. A changed parent symlink, missing file, final symlink, ambiguous link or lookup error sends the request through SQLite’s normal path resolver.
+
+The worker registers a private file system interface. The default stays unchanged. System SQLite opens and locks the database, reads the current contents and closes the handle for every request. Writes, scans, relative filenames, URI connections, other applications and Linux use their existing paths. The [worker tests](tests/worker_paths.c) compare the private and default interfaces across replacements, retargeted links and a writer with uncommitted changes.

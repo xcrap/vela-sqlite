@@ -7,6 +7,21 @@
 // lifetime and JSON checks. Only batch allows multiple prepared statements.
 enum { VX_EXEC, VX_QUERY, VX_BATCH, VX_SCAN };
 
+#ifdef __APPLE__
+// A Mach-O common symbol is zero-filled for standalone programs. The
+// native worker supplies the initialized slot at link time. A local weak
+// function can bind too early in a single Vela assembly translation unit.
+__attribute__((common)) int (*vx_sql_worker_open)(const char *, sqlite3 **, int);
+#endif
+
+static int vx_sql_open(const char *path, sqlite3 **db, int flags) {
+#ifdef __APPLE__
+    if (flags == SQLITE_OPEN_READONLY && vx_sql_worker_open)
+        return vx_sql_worker_open(path, db, flags | SQLITE_OPEN_NOMUTEX);
+#endif
+    return sqlite3_open_v2(path, db, flags | SQLITE_OPEN_NOMUTEX, NULL);
+}
+
 vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b,
                  const char *c, const char *d, uint64_t mode) {
     const char *args[] = { a, b, c, d };
@@ -27,7 +42,7 @@ vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b
     vx_result result = { VX_EMPTY, VX_EMPTY };
     // A connection lives only within this synchronous call. No other thread
     // can access its handle or statements, even in a multi-worker server.
-    if (sqlite3_open_v2(path, &db, flags | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) goto sql_error;
+    if (vx_sql_open(path, &db, flags) != SQLITE_OK) goto sql_error;
     sqlite3_busy_timeout(db, 2000);
     // A one-pass scan rarely reuses pages. Bound cache churn without mapping
     // the file or changing SQLite locking. URI filenames may explicitly ask
