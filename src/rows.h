@@ -83,7 +83,7 @@ static int vx_sql_text(vx_sql_output *out, const char *text, size_t n) {
     if (vx_sql_plain(text, n)) {
         if (!vx_sql_reserve(out, n + 2)) return 0;
         out->data[out->length++] = '"';
-        memcpy(out->data + out->length, text, n);
+        vx_sql_copy(out->data + out->length, text, n);
         out->length += n;
         out->data[out->length++] = '"';
         return 1;

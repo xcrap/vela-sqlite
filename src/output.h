@@ -26,9 +26,26 @@ static int vx_sql_reserve(vx_sql_output *out, size_t extra) {
     return 1;
 }
 
+// Most quoted column names, text and integers fit a pair of overlapping
+// loads. Both ends are inside the actual field, even at the result limit.
+static inline void vx_sql_copy(char *dest, const char *src, size_t n) {
+    if (n >= 8 && n <= 16) {
+        memcpy(dest, src, 8);
+        memcpy(dest + n - 8, src + n - 8, 8);
+    } else if (n >= 4 && n < 8) {
+        memcpy(dest, src, 4);
+        memcpy(dest + n - 4, src + n - 4, 4);
+    } else if (n > 16 && n <= 32) {
+        memcpy(dest, src, 16);
+        memcpy(dest + n - 16, src + n - 16, 16);
+    } else {
+        memcpy(dest, src, n);
+    }
+}
+
 static int vx_sql_append(vx_sql_output *out, const char *src, size_t n) {
     if (!vx_sql_reserve(out, n)) return 0;
-    memcpy(out->data + out->length, src, n);
+    vx_sql_copy(out->data + out->length, src, n);
     out->length += n;
     return 1;
 }

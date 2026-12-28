@@ -50,3 +50,5 @@ The [row encoder](src/rows.h) escapes each column name once after the first row 
 Each synchronous call creates its own connection and closes it before returning. It uses `SQLITE_OPEN_NOMUTEX` because its handles and statements are private to the calling thread. SQLite still coordinates access to the database file across connections and worker processes.
 
 For fields of eight to fifteen bytes, the [row encoder](src/rows.h) checks the first and last eight bytes together. Overlapping the reads covers every byte without reading past a field boundary. Quotes, escapes, control characters and non-ASCII text still go through validation and JSON escaping.
+
+The [output buffer](src/output.h) copies short keys, numbers and plain text of 4 to 32 bytes using two fixed-width copies. The copies may overlap but stay inside the field and the reserved output space. Other sizes use ordinary `memcpy`.

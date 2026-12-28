@@ -10,6 +10,13 @@ from native_case import NativeCase, VELA
 
 
 class SQLite(NativeCase):
+    def test_worker_page_allocation_and_release(self):
+        tests = Path(__file__).resolve().parent
+        self.run_cmd("cc", "-O2", tests.parent / "src/worker.c", tests / "worker_pages.c",
+                     "-lsqlite3", "-o", "pages")
+        self.run_cmd("./pages")
+        self.run_cmd("./pages", "initialized")
+
     def test_scan_is_read_only_and_connection_local(self):
         exe = self.build('''
 import sqlite
@@ -95,6 +102,20 @@ fn main() { print(sqlite.query(":memory:", "select ? as value", arg(1))?) }
             for i in (0, 7, 8, n - 1):
                 value = "x" * min(i, n - 1) + '"' + "z" * max(0, n - i - 1)
                 self.assertEqual(json.loads(self.run_cmd(exe, value).stdout), [{"value": value}])
+
+    def test_short_field_copies(self):
+        exe = self.build('''
+import sqlite
+fn main() { print(sqlite.query(":memory:", arg(1))?) }
+''')
+        # Distinguishable ends catch shifted or missing bytes in overlapping
+        # copies. Cross all copy widths and force growth during a single row.
+        alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+        row = {alphabet[:n]: alphabet[::-1][:n] for n in range(35)}
+        row.update({f"number{n}": (-1)**n * 10**n for n in range(19)})
+        sql = "select " + ",".join(f'{v!r} as "{k}"' for k, v in row.items())
+        expected = json.dumps([row], separators=(",", ":"))
+        self.assertEqual(self.run_cmd(exe, sql).stdout, expected + "\n")
 
     def test_result_growth(self):
         exe = self.build('''
