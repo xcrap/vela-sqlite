@@ -1,11 +1,9 @@
 #include "output.h"
 
-// Cache quoted names once after the first step, allowing SQLite to recompile
-// the query. Small result schemas keep their keys directly in the call frame.
+// Store positions in the first JSON row. A growing output buffer can move,
+// so retain offsets instead of pointers or separate copies of the keys.
 typedef struct {
-    char *bytes;
-    size_t length;
-    char local[64];
+    size_t offset, length;
 } vx_sql_key;
 
 typedef struct {
@@ -15,11 +13,7 @@ typedef struct {
 } vx_sql_keys;
 
 static void vx_sql_free_keys(vx_sql_keys *keys) {
-    for (int i = 0; i < keys->count; i++) {
-        vx_sql_key *k = &keys->fields[i];
-        if (k->bytes != k->local) free(k->bytes);
-    }
-    if (keys->fields != keys->local) free(keys->fields);
+    if (keys->fields && keys->fields != keys->local) free(keys->fields);
 }
 
 // An ASCII field with no bytes below 32, quote or backslash is valid
@@ -43,37 +37,6 @@ static int vx_sql_plain(const char *text, size_t n) {
     while (n--) {
         unsigned c = *p++;
         if (c - 32u > 95 || c == '"' || c == '\\') return 0;
-    }
-    return 1;
-}
-
-static int vx_sql_init_keys(sqlite3_stmt *stmt, vx_sql_keys *keys) {
-    int columns = sqlite3_column_count(stmt);
-    keys->fields = columns <= 8 ? keys->local : calloc(columns, sizeof(*keys->fields));
-    if (!keys->fields) return 0;
-    for (int i = 0; i < columns; i++) {
-        const char *name = sqlite3_column_name(stmt, i);
-        if (!name) return 0;
-        size_t n = strlen(name);
-        int plain = vx_sql_plain(name, n);
-        if (n > (SIZE_MAX - 4) / 6 || (!plain && !vx_utf8(name, n))) return 0;
-        vx_sql_key *k = &keys->fields[i];
-        size_t capacity = (plain ? n : 6 * n) + 4;
-        k->bytes = capacity <= sizeof k->local ? k->local : malloc(capacity);
-        if (!k->bytes) return 0;
-        keys->count++;
-        k->bytes[0] = i ? ',' : '{';
-        char *end = k->bytes + 1;
-        if (plain) {
-            *end++ = '"';
-            memcpy(end, name, n);
-            end += n;
-            *end++ = '"';
-        } else {
-            end = vx_escape_into(end, name, n, 0);
-        }
-        *end++ = ':';
-        k->length = end - k->bytes;
     }
     return 1;
 }
@@ -124,9 +87,27 @@ static int vx_sql_integer(vx_sql_output *out, int64_t value) {
 }
 
 static int vx_sql_row(sqlite3_stmt *stmt, vx_sql_output *out, vx_sql_keys *keys) {
-    if (!keys->fields && !vx_sql_init_keys(stmt, keys)) return 0;
+    int first = !keys->fields;
+    if (first) {
+        // SQLite may recompile the statement on the first step.
+        keys->count = sqlite3_column_count(stmt);
+        keys->fields = keys->count <= 8 ? keys->local : malloc(keys->count * sizeof(*keys->fields));
+        if (!keys->fields) return 0;
+    }
     for (int i = 0; i < keys->count; i++) {
-        if (!vx_sql_append(out, keys->fields[i].bytes, keys->fields[i].length)) return 0;
+        vx_sql_key *key = &keys->fields[i];
+        if (first) {
+            const char *name = sqlite3_column_name(stmt, i);
+            key->offset = out->length;
+            if (!name || !vx_sql_char(out, i ? ',' : '{') ||
+                !vx_sql_text(out, name, strlen(name)) || !vx_sql_char(out, ':')) return 0;
+            key->length = out->length - key->offset;
+        } else {
+            // Reserve before looking up the source in the possibly moved buffer.
+            if (!vx_sql_reserve(out, key->length)) return 0;
+            vx_sql_copy(out->data + out->length, out->data + key->offset, key->length);
+            out->length += key->length;
+        }
         switch (sqlite3_column_type(stmt, i)) {
             case SQLITE_INTEGER:
                 if (!vx_sql_integer(out, sqlite3_column_int64(stmt, i))) return 0;

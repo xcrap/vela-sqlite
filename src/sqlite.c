@@ -35,9 +35,7 @@ vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
     vx_sql_output out = {0};
-    // Inline key bytes are initialized on first use, including on failure.
     vx_sql_keys keys;
-    keys.count = 0;
     keys.fields = NULL;
     vx_result result = { VX_EMPTY, VX_EMPTY };
     // A connection lives only within this synchronous call. No other thread

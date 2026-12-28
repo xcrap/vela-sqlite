@@ -127,7 +127,7 @@ fn main() { print(sqlite.query(":memory:", arg(1), arg(2))?) }
 import sqlite
 fn main() { print(sqlite.query(":memory:", arg(1), arg(2))?) }
 ''')
-        # Cross full vector boundaries and the 64-byte inline key threshold.
+        # Cross vector boundaries and the initial output capacity.
         for n in (0, 7, 8, 9, 12, 14, 15, 16, 17, 24, 31, 32, 60, 61, 1024):
             key = "a" * n
             for suffix in ("", '"', '\\', '🍇'):
@@ -184,7 +184,7 @@ fn main() {
     print(b)
 }
 ''')
-        # Force both key storage paths and multiple growth steps while
+        # Use a wide schema and multiple growth steps while
         # holding onto the result across a second independent query.
         names = ["k" * n + '"🌊' + str(n) for n in (1, 3, 5, 6, 9, 12, 31, 255, 512)]
         sql = "select " + ",".join('?1 as "' + k.replace('"', '""') + '"' for k in names)
@@ -194,6 +194,22 @@ fn main() {
         self.assertEqual(rows[1], '[{"id":3}]')
         asm = self.run_cmd(VELA, "asm", "example.vel").stdout
         self.assertNotIn("_sqlite3_str_append", {word for word in asm.split() if word.startswith("_sqlite3")})
+
+    def test_repeated_keys_after_buffer_growth(self):
+        exe = self.build('''
+import sqlite
+fn main() { print(sqlite.query(":memory:", arg(1))?) }
+''')
+        # Large escaped names force growth both while saving the first row
+        # and while copying keys from it. Exercise both offset storage paths.
+        for count in (1, 8, 9):
+            names = [str(i) + '🌊"\\' * (100 + i) for i in range(count)]
+            columns = ", ".join('n as "' + name.replace('"', '""') + '"' for name in names)
+            sql = ("with recursive r(n) as (values(0) union all select n+1 from r where n<16) "
+                   "select " + columns + " from r order by n")
+            expected = [dict.fromkeys(names, n) for n in range(17)]
+            self.assertEqual(self.run_cmd(exe, sql).stdout,
+                             json.dumps(expected, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     def test_sqlite_result_limit_includes_nul(self):
         (self.base / "query.vel").write_text('''
