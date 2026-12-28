@@ -60,6 +60,12 @@ uint64_t vx_ext_sawOpen(void) { return previous_path.input[0] != 0; }
                      "-pthread", "-lsqlite3", "-o", "memory")
         self.run_cmd("./memory")
 
+    def test_scan_read_ahead(self):
+        tests = Path(__file__).resolve().parent
+        self.run_cmd("cc", "-O2", "-I", tests.parent / "src", tests / "read_ahead.c",
+                     "-lsqlite3", "-o", "ahead")
+        self.run_cmd("./ahead")
+
     def test_scan_is_read_only_and_connection_local(self):
         exe = self.build('''
 import sqlite

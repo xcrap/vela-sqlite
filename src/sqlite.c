@@ -2,6 +2,7 @@
 #include <math.h>
 
 #include "rows.h"
+#include "ahead.h"
 
 // SQL mode is selected at compile time. All modes share binding,
 // lifetime and JSON checks. Only batch allows multiple prepared statements.
@@ -22,6 +23,16 @@ static int vx_sql_open(const char *path, sqlite3 **db, int flags) {
     return sqlite3_open_v2(path, db, flags | SQLITE_OPEN_NOMUTEX, NULL);
 }
 
+// Some SQLite builds count every executed instruction for profiling tools,
+// including the one in macOS. Nothing here reads those counts.
+static void vx_sql_no_statistics(sqlite3 *db) {
+#ifdef SQLITE_DBCONFIG_STMT_SCANSTATUS
+    sqlite3_db_config(db, SQLITE_DBCONFIG_STMT_SCANSTATUS, 0, NULL);
+#else
+    (void)db;
+#endif
+}
+
 vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b,
                  const char *c, const char *d, uint64_t mode) {
     const char *args[] = { a, b, c, d };
@@ -34,6 +45,7 @@ vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b
     if (scan) flags |= SQLITE_OPEN_PRIVATECACHE;
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
+    vx_sql_ahead *ahead = NULL;
     vx_sql_output out = {0};
     vx_sql_keys keys;
     keys.fields = NULL;
@@ -42,12 +54,15 @@ vx_result vx_sql(const char *path, const char *sql, const char *a, const char *b
     // can access its handle or statements, even in a multi-worker server.
     if (vx_sql_open(path, &db, flags) != SQLITE_OK) goto sql_error;
     sqlite3_busy_timeout(db, 2000);
-    // A one-pass scan rarely reuses pages. Bound cache churn without mapping
-    // the file or changing SQLite locking. URI filenames may explicitly ask
-    // for shared caching, so never tune the pager for those connections.
-    if (scan && strncmp(path, "file:", 5) != 0 &&
-        sqlite3_exec(db, "PRAGMA main.cache_size=-64", NULL, NULL, NULL) != SQLITE_OK)
-        goto sql_error;
+    vx_sql_no_statistics(db);
+    // A one-pass scan rarely reuses pages. Bound cache churn and read ahead
+    // without mapping the file or changing SQLite locking. URI filenames may
+    // ask for shared caching, so never tune the pager for those connections.
+    if (scan && strncmp(path, "file:", 5) != 0) {
+        ahead = vx_sql_read_ahead(db);
+        if (sqlite3_exec(db, "PRAGMA main.cache_size=-64", NULL, NULL, NULL) != SQLITE_OK)
+            goto sql_error;
+    }
     do {
         // SQLite locates statement boundaries, including quoted semicolons
         // and trigger bodies. Never substitute parameter text into SQL.
@@ -107,6 +122,7 @@ done:
     vx_sql_free_keys(&keys);
     if (out.data) vx_release(out.data);
     sqlite3_finalize(stmt);
-    sqlite3_close(db);
+    // The file uses this state until its connection has closed.
+    if (sqlite3_close(db) == SQLITE_OK) free(ahead);
     return result;
 }

@@ -26,7 +26,7 @@ fn main() {
 }
 ```
 
-For ordinary paths the adapter requests a private page cache and sets `PRAGMA main.cache_size=-64` on that connection only. This asks SQLite for approximately 64 KiB of data pages. SQLite remains responsible for page reads, locking and consistency. The hint is skipped for `file:` URI names because they can request a shared cache. Use `query` for joins, index probes or other reads likely to benefit from cached pages. Its cache settings are unchanged.
+For ordinary paths the adapter requests a private page cache and sets `PRAGMA main.cache_size=-64` on that connection only. This asks SQLite for approximately 64 KiB of data pages. SQLite remains responsible for page reads, locking and consistency. When SQLite reads pages in file order, the [adapter](src/ahead.h) fetches the next 16 to 64 KiB in one system call and serves the following pages from that block. It drops the block whenever SQLite changes a lock, so every page belongs to the same read transaction. The file is never memory-mapped. Both settings are skipped for `file:` URI names because they can request a shared cache. Use `query` for joins, index probes or other reads likely to benefit from cached pages. Its cache settings are unchanged.
 
 ## Multiple statements on one connection
 
@@ -48,6 +48,8 @@ SQLite's usual autocommit rules apply. If a later statement fails, earlier commi
 The [row encoder](src/rows.h) escapes each column name directly into the first JSON row. Later rows reuse those bytes by offset, even when the output buffer moves. Up to eight columns keep their offsets and lengths on the stack. The [output buffer](src/output.h) grows as needed and becomes the returned Vela string. It includes the trailing NUL in SQLite's length limit. Integers and text go directly into this buffer when space permits. ASCII names and fields without control bytes, quotes or backslashes can be copied directly after one scan. The general encoder handles Unicode and escaped fields in bounded chunks when needed. The query validates every text field and discards the entire response if any row contains malformed UTF-8, NUL, a blob or a nonfinite number.
 
 Each synchronous call creates its own connection and closes it before returning. It uses `SQLITE_OPEN_NOMUTEX` because its handles and statements are private to the calling thread. SQLite still coordinates access to the database file across connections and worker processes.
+
+The connection also turns off [statement statistics](https://www.sqlite.org/c3ref/c_dbconfig_defensive.html#sqlitedbconfigstmtscanstatus) in SQLite builds that collect them, such as the one in macOS. They count each executed instruction for profiling tools and do not affect results.
 
 For fields of eight to fifteen bytes, the [row encoder](src/rows.h) checks the first and last eight bytes together. Overlapping the reads covers every byte without reading past a field boundary. Quotes, escapes, control characters and non-ASCII text still go through validation and JSON escaping.
 
