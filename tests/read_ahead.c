@@ -1,4 +1,5 @@
 // Compare scans that read ahead with SQLite's own reads of the same file.
+#include <poll.h>
 #include <sqlite3.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +27,7 @@ static sqlite3 *reader(const char *path, vx_sql_ahead **ahead) {
 }
 
 // Hash every value and the final status, so failures must match too.
+static int status;
 static uint64_t answer(sqlite3 *db, const char *sql) {
     sqlite3_stmt *q = NULL;
     uint64_t h = 1469598103934665603u;
@@ -39,6 +41,7 @@ static uint64_t answer(sqlite3 *db, const char *sql) {
         }
     }
     sqlite3_finalize(q);
+    status = rc;
     return h ^ (uint64_t)rc << 48;
 }
 
@@ -161,6 +164,195 @@ static void snapshot(void) {
     remove_db("snap.db");
 }
 
+// Fail reads that touch one range of the file, below any read-ahead.
+static struct {
+    sqlite3_io_methods methods;
+    const sqlite3_io_methods *base;
+    sqlite3_int64 from, to;
+    int code, once, reads;
+} faulty;
+
+static int faulty_read(sqlite3_file *file, void *out, int n, sqlite3_int64 at) {
+    faulty.reads++;
+    if (at < faulty.to && at + n > faulty.from) {
+        if (faulty.once) faulty.to = 0;
+        memset(out, 0, n);
+        return faulty.code;
+    }
+    return faulty.base->xRead(file, out, n, at);
+}
+
+static uint64_t with_fault(int ahead, const char *sql, sqlite3_int64 at, int code, int once) {
+    sqlite3 *db = reader("fault.db", NULL);
+    sqlite3_file *file = NULL;
+    vx_sql_ahead *a = NULL;
+    CHECK(sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file) == SQLITE_OK);
+    faulty.base = file->pMethods;
+    faulty.methods = *faulty.base;
+    faulty.methods.xRead = faulty_read;
+    faulty.from = at;
+    faulty.to = code ? at + 1 : 0;
+    faulty.code = code;
+    faulty.once = once;
+    faulty.reads = 0;
+    file->pMethods = &faulty.methods;
+    if (ahead) CHECK((a = vx_sql_read_ahead(db)));
+    uint64_t result = answer(db, sql);
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+    free(a);
+    return result;
+}
+
+// A failed or short read has the result SQLite gives without read-ahead. If
+// the read of a block fails and the page alone then succeeds, so does the scan.
+static void faults(void) {
+    const char *all = "select sum(n), sum(length(s)) from t not indexed";
+    sqlite3 *db = fill("fault.db", 4096);
+    long long pages;
+    sqlite3_stmt *q;
+    CHECK(sqlite3_prepare_v2(db, "pragma page_count", -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW);
+    pages = sqlite3_column_int64(q, 0);
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    uint64_t good = with_fault(0, all, 0, SQLITE_OK, 0);
+    int plain = faulty.reads;
+    CHECK(with_fault(1, all, 0, SQLITE_OK, 0) == good);
+    CHECK(faulty.reads < plain / 4);
+    int codes[] = {SQLITE_IOERR_READ, SQLITE_IOERR_SHORT_READ}, failed = 0, recovered = 0;
+    for (long long page = 0; page < pages; page += 3) {
+        for (int k = 0; k < 2; k++) {
+            sqlite3_int64 at = page * 4096 + (page * 577) % 4096;
+            CHECK(with_fault(0, all, at, codes[k], 0) == with_fault(1, all, at, codes[k], 0));
+            failed += status != SQLITE_DONE;
+            uint64_t once = with_fault(1, all, at, codes[k], 1);
+            CHECK(once == good || status != SQLITE_DONE);
+            recovered += once == good;
+        }
+    }
+    CHECK(failed > 100 && recovered > 100);
+    remove_db("fault.db");
+}
+
+// Scans that interleave, restart or stop early, on shared and separate
+// connections. Row k of t always holds the number k.
+static void interleaved(void) {
+    static int length[9000];
+    sqlite3_stmt *lengths;
+    sqlite3 *db = fill("mixed.db", 4096);
+    CHECK(sqlite3_prepare_v2(db, "select length(s) from t order by n", -1, &lengths, NULL) == SQLITE_OK);
+    for (int k = 0; k < 9000; k++) {
+        CHECK(sqlite3_step(lengths) == SQLITE_ROW);
+        length[k] = sqlite3_column_int(lengths, 0);
+    }
+    sqlite3_finalize(lengths);
+    sqlite3_close(db);
+    for (int turn = 0; turn < 20; turn++) {
+        vx_sql_ahead *a, *b;
+        sqlite3 *first = reader("mixed.db", &a), *second = reader("mixed.db", &b);
+        sqlite3_stmt *q[4];
+        int row[4] = {0};
+        unsigned seed = turn + 1;
+        for (int i = 0; i < 4; i++)
+            CHECK(sqlite3_prepare_v2(i < 3 ? first : second, "select n, length(s) from t not indexed", -1, &q[i], NULL) == SQLITE_OK);
+        for (int step = 0; step < 300; step++) {
+            seed = seed * 1103515245 + 12345;
+            int i = (seed >> 16) % 4;
+            for (int n = (seed >> 8) % 200; n > 0; n--) {
+                if (sqlite3_step(q[i]) != SQLITE_ROW) { CHECK(row[i] == 9000); row[i] = 0; break; }
+                int k = row[i]++;
+                CHECK(sqlite3_column_int(q[i], 0) == k && sqlite3_column_int(q[i], 1) == length[k]);
+            }
+            if (seed % 31 == 0) { sqlite3_reset(q[i]); row[i] = 0; }
+        }
+        for (int i = 0; i < 4; i++) sqlite3_finalize(q[i]);
+        CHECK(sqlite3_close(first) == SQLITE_OK && sqlite3_close(second) == SQLITE_OK);
+        free(a);
+        free(b);
+    }
+    remove_db("mixed.db");
+}
+
+// Another process adds one to every row, commit after commit, until its input
+// closes. A scan must never see two different numbers.
+static int write_until_closed(const char *path) {
+    sqlite3 *db;
+    struct pollfd input = {.fd = 0, .events = POLLIN};
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    sqlite3_busy_timeout(db, 5000);
+    run(db, "pragma synchronous=off");
+    for (int i = 0; !poll(&input, 1, 0); i++) {
+        run(db, "update w set n = n + 1");
+        // Move the commits into the database file, where scans read ahead.
+        if (i % 2) sqlite3_exec(db, i % 4 == 1 ? "pragma wal_checkpoint" : "pragma wal_checkpoint(truncate)", NULL, NULL, NULL);
+    }
+    sqlite3_close(db);
+    return 0;
+}
+
+static void processes(const char *self, const char *journal) {
+    char text[256];
+    sqlite3 *db = fill("shared.db", 4096);
+    snprintf(text, sizeof text, "pragma journal_mode=%s; create table w(n integer);"
+             "insert into w select 1000000 from t, (select 1 union select 2 union select 3)", journal);
+    run(db, text);
+    sqlite3_close(db);
+    snprintf(text, sizeof text, "'%s' write shared.db", self);
+    FILE *writer = popen(text, "w");
+    CHECK(writer);
+    vx_sql_ahead *kept;
+    sqlite3 *same = reader("shared.db", &kept);
+    sqlite3_busy_timeout(same, 5000);
+    long long last = 0;
+    int changed = 0, scans = 0;
+    for (; scans < 100000 && changed < 60; scans++) {
+        vx_sql_ahead *fresh = NULL;
+        sqlite3 *one = scans % 2 ? reader("shared.db", &fresh) : same;
+        sqlite3_stmt *q;
+        sqlite3_busy_timeout(one, 5000);
+        int early = scans % 4 == 0, rows = 0, rc;
+        long long number = 0;
+        CHECK(sqlite3_prepare_v2(one, "select n from w", -1, &q, NULL) == SQLITE_OK);
+        while ((rc = sqlite3_step(q)) == SQLITE_ROW) {
+            long long n = sqlite3_column_int64(q, 0);
+            if (!rows++) number = n;
+            CHECK(n == number);
+            if (early && rows == 1200) break;
+            if (rows % 6000 == 0) usleep(1500);  // Let commits land during the scan.
+        }
+        CHECK(early ? rc == SQLITE_ROW : rc == SQLITE_DONE && rows == 27000);
+        CHECK(sqlite3_finalize(q) == SQLITE_OK);
+        if (fresh) { CHECK(sqlite3_close(one) == SQLITE_OK); free(fresh); }
+        CHECK(number >= last);
+        changed += number != last;
+        last = number;
+    }
+    CHECK(changed == 60);
+    CHECK(sqlite3_close(same) == SQLITE_OK);
+    free(kept);
+    CHECK(!pclose(writer));
+    remove_db("shared.db");
+}
+
+// In rollback mode a writer has to wait for the scan to end. SQLite calls the
+// database busy. The build in macOS can report a failed lock instead.
+static void blocked(void) {
+    sqlite3 *writer = fill("block.db", 4096);
+    vx_sql_ahead *a;
+    sqlite3 *db = reader("block.db", &a);
+    sqlite3_stmt *q;
+    CHECK(sqlite3_prepare_v2(db, "select n from t not indexed", -1, &q, NULL) == SQLITE_OK);
+    for (int k = 0; k < 9000; k++) {
+        CHECK(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == k);
+        if (k % 1000 == 500) CHECK(sqlite3_exec(writer, "update t set n = -1", NULL, NULL, NULL) != SQLITE_OK);
+    }
+    CHECK(sqlite3_step(q) == SQLITE_DONE && sqlite3_finalize(q) == SQLITE_OK);
+    run(writer, "update t set n = -1");
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+    free(a);
+    sqlite3_close(writer);
+    remove_db("block.db");
+}
+
 // Any mix of offsets and sizes returns the bytes and status of a direct read.
 enum { FILE_SIZE = 300123 };
 static unsigned char memory[FILE_SIZE];
@@ -197,13 +389,19 @@ static void offsets(void) {
     free(a);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3) return write_until_closed(argv[2]);
     offsets();
     page_sizes();
     changes("delete");
     changes("truncate");
     changes("wal");
     snapshot();
+    blocked();
+    faults();
+    interleaved();
+    processes(argv[0], "delete");
+    processes(argv[0], "wal");
     // Nothing to attach to: the connection stays as it was.
     sqlite3 *db;
     CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK && !vx_sql_read_ahead(db));

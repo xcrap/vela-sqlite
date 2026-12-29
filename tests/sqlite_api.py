@@ -1,7 +1,9 @@
 """Native integration tests for SQLite."""
 import json
+import os
 import sqlite3
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -65,6 +67,36 @@ uint64_t vx_ext_sawOpen(void) { return previous_path.input[0] != 0; }
         self.run_cmd("cc", "-O2", "-I", tests.parent / "src", tests / "read_ahead.c",
                      "-lsqlite3", "-o", "ahead")
         self.run_cmd("./ahead")
+
+    def test_scan_that_ends_early_frees_its_memory(self):
+        exe = self.build('''
+import sqlite
+fn main() {
+    path = arg(1)
+    rounds = arg(2)
+    for i in 0..rounds.len {
+        first = sqlite.scan(path, "select n from t limit 2")?
+        bad = sqlite.scan(path, "select case when n < 15000 then n else x'00' end as n from t")
+        if first != "[{\\"n\\":0},{\\"n\\":1}]" || bad.ok { fail("unexpected result") }
+    }
+    print("done")
+}
+''')
+        path = self.base / "early.sqlite"
+        with sqlite3.connect(path) as writer:
+            writer.execute("create table t(n integer)")
+            writer.executemany("insert into t values (?)", ((i,) for i in range(20000)))
+        writer.close()
+        peaks = []
+        for rounds in (10, 400):
+            with subprocess.Popen([exe, path, "x" * rounds], stdout=subprocess.PIPE) as proc:
+                self.assertEqual(proc.stdout.read(), b"done\n")
+                _, status, usage = os.wait4(proc.pid, 0)
+                proc.returncode = os.waitstatus_to_exitcode(status)
+            self.assertEqual(proc.returncode, 0)
+            peaks.append(usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+        # One lost block per scan would add at least 25 MB.
+        self.assertLess(peaks[1] - peaks[0], 8 << 20)
 
     def test_scan_is_read_only_and_connection_local(self):
         exe = self.build('''
