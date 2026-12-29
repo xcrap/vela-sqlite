@@ -1,5 +1,17 @@
 # SQLite
 
+## Workspace checkout
+
+This repository is pinned at `packages/vela-sqlite` in the [Vela workspace](https://github.com/xcrap/vela). Build and test from the workspace root so the compiler and shared fixtures match.
+
+```sh
+git clone --recurse-submodules https://github.com/xcrap/vela.git
+cd vela
+git -C packages/vela-sqlite switch -c my-change
+```
+
+For an existing workspace, run `git submodule update --init --recursive` before starting work. Commit changes inside this repository first, then update the workspace pin when the integration tests pass.
+
 Use `import sqlite` for prepared statements through the [native adapter](src/sqlite.c). `query` opens an existing database read-only and returns a JSON array of records. `exec` can create the database and accepts a statement without returned rows. Both accept one statement. Bind up to four text values per call using placeholders.
 
 ```vela
@@ -41,7 +53,7 @@ fn main() {
 
 `sqlite.batch(path, sql, ...)` opens one writable connection. SQLite parses each statement in order and consumes its bindings from the remaining arguments. Numbered placeholders start again at `?1` for each statement. Use trusted SQL and pass external values through placeholders. Only the final statement may return rows and it must then be read-only. A batch without a query returns an empty success string.
 
-SQLite's usual autocommit rules apply. If a later statement fails, earlier committed changes persist. For atomic writes, include `BEGIN` and `COMMIT` in the script. A transaction left open at exit is rolled back and reported as an error. See [the expense app](../../apps/vela-expenses/README.md). Run `python3 packages/vela-sqlite/tests/sqlite_api.py` from the workspace root.
+SQLite's usual autocommit rules apply. If a later statement fails, earlier committed changes persist. For atomic writes, include `BEGIN` and `COMMIT` in the script. A transaction left open at exit is rolled back and reported as an error. See [the expense app](https://github.com/xcrap/vela-expenses/blob/main/README.md). Run `python3 packages/vela-sqlite/tests/sqlite_api.py` from the workspace root.
 
 ## Query encoding
 
@@ -57,7 +69,7 @@ The [output buffer](src/output.h) copies short keys, numbers and plain text of 4
 
 ## Native Web workers
 
-At startup the standalone [notebook worker](../vela-web/native/README.md) offers the system SQLite library 16 reusable page slots (72 KiB). The [worker allocator](src/worker_pool.h) also provides 256 slots of 128 bytes, 8 slots of 256 bytes, 6 slots of 4 KiB and one slot of 8 KiB for allocations the size of the connection lookaside hint. Total reserved storage is 138 KiB per process, or 4.31 MiB across 32 workers, plus bookkeeping.
+At startup the standalone [notebook worker](https://github.com/xcrap/vela-web/blob/main/native/README.md) offers the system SQLite library 16 reusable page slots (72 KiB). The [worker allocator](src/worker_pool.h) also provides 256 slots of 128 bytes, 8 slots of 256 bytes, 6 slots of 4 KiB and one slot of 8 KiB for allocations the size of the connection lookaside hint. Total reserved storage is 138 KiB per process, or 4.31 MiB across 32 workers, plus bookkeeping.
 
 Blocks of 4 KiB cover requests between 1 KiB and 4 KiB. Other sizes outside the pools and requests that exceed the available slots use the original allocator. SQLite charges the full slot size for pooled allocations when accounting is enabled. Setup preserves SQLite’s memory limits and threading mode and leaves an already initialized library alone.
 
