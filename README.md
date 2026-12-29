@@ -80,3 +80,7 @@ The pools retain storage only. Every request still opens the database, prepares 
 The standalone worker links a [Darwin adapter](src/worker_paths.h) for ordinary read-only queries with absolute filenames. It remembers one filename and its SQLite resolution per thread. Before using that resolution again, it asks the kernel for the current full path and file attributes. Only a regular file with one link and a matching full path qualifies. A changed parent symlink, missing file, final symlink, ambiguous link or lookup error sends the request through SQLite’s normal path resolver.
 
 The worker registers a private file system interface. The default stays unchanged. System SQLite opens and locks the database, reads the current contents and closes the handle for every request. Writes, scans, relative filenames, URI connections, other applications and Linux use their existing paths. The [worker tests](tests/worker_paths.c) compare the private and default interfaces across replacements, retargeted links and a writer with uncommitted changes.
+
+## License
+
+Vela SQLite is available under the [MIT License](LICENSE).
