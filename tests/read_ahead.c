@@ -8,6 +8,16 @@
 #include <unistd.h>
 #include "ahead.h"
 
+#ifdef VELA_ASM_TEST
+#include <stddef.h>
+_Static_assert(sizeof(sqlite3_io_methods) == 152, "unexpected file method table");
+_Static_assert(offsetof(vx_sql_ahead, data) == 184, "unexpected scan state");
+extern vx_sql_ahead *test_read_ahead(sqlite3 *);
+extern int test_ahead_read(sqlite3_file *, void *, int, sqlite3_int64);
+#define vx_sql_read_ahead test_read_ahead
+#define vx_ahead_read test_ahead_read
+#endif
+
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 static void run(sqlite3 *db, const char *sql) {

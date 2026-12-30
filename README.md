@@ -12,7 +12,7 @@ git -C packages/vela-sqlite switch -c my-change
 
 For an existing workspace, run `git submodule update --init --recursive` before starting work. Commit changes inside this repository first, then update the workspace pin when the integration tests pass.
 
-Use `import sqlite` for prepared statements through the [native adapter](src/sqlite.c). `query` opens an existing database read-only and returns a JSON array of records. `exec` can create the database and accepts a statement without returned rows. Both accept one statement. Bind up to four text values per call using placeholders.
+Use `import sqlite` for prepared statements. The self-hosted Linux x86-64 compiler uses the [assembly adapter](src/linux-x86_64.s). The legacy compiler uses the [C adapter](src/sqlite.c). `query` opens an existing database read-only and returns a JSON array of records. `exec` can create the database and accepts a statement without returned rows. Both accept one statement. Bind up to four text values per call using placeholders.
 
 ```vela
 import sqlite
@@ -55,7 +55,15 @@ fn main() {
 
 SQLite's usual autocommit rules apply. If a later statement fails, earlier committed changes persist. For atomic writes, include `BEGIN` and `COMMIT` in the script. A transaction left open at exit is rolled back and reported as an error. See [the expense app](https://github.com/xcrap/vela-expenses/blob/main/README.md). Run `python3 packages/vela-sqlite/tests/sqlite_api.py` from the workspace root.
 
-## Query encoding
+## Standalone Linux x86-64
+
+The standalone build uses Python, GNU `as`, GNU `ld` and the installed SQLite runtime (`libsqlite3.so.0`, version 3.24 or newer). It needs no SQLite headers, C compiler or Rust toolchain. The resulting program links to SQLite and glibc. A program that does not use SQLite has no SQLite dependency.
+
+The adapter opens a private handle per call, binds text with its byte length and asks SQLite to parse each statement. It validates NUL-free UTF-8 before JSON escaping, rejects blobs and nonfinite numbers and discards the complete result on any error. The SQLite string builder enforces the connection’s length limit, including room for the terminating NUL. The finished bytes are copied into an owned Vela result. File scans use a private cache and bounded read-ahead, invalidated on every lock transition. URI connections retain SQLite’s own cache policy.
+
+The package test suite compares the two adapters against the same SQLite VFS scenarios. Compiling the independent test fixtures requires development headers and a C compiler.
+
+## Query encoding in the legacy adapter
 
 The [row encoder](src/rows.h) escapes each column name directly into the first JSON row. Later rows reuse those bytes by offset, even when the output buffer moves. Up to eight columns keep their offsets and lengths on the stack. The [output buffer](src/output.h) grows as needed and becomes the returned Vela string. It includes the trailing NUL in SQLite's length limit. Integers and text go directly into this buffer when space permits. ASCII names and fields without control bytes, quotes or backslashes can be copied directly after one scan. The general encoder handles Unicode and escaped fields in bounded chunks when needed. The query validates every text field and discards the entire response if any row contains malformed UTF-8, NUL, a blob or a nonfinite number.
 

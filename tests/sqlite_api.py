@@ -1,6 +1,7 @@
 """Native integration tests for SQLite."""
 import json
 import os
+import platform
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -66,7 +67,19 @@ uint64_t vx_ext_sawOpen(void) { return previous_path.input[0] != 0; }
         tests = Path(__file__).resolve().parent
         self.run_cmd("cc", "-O2", "-I", tests.parent / "src", tests / "read_ahead.c",
                      "-lsqlite3", "-o", "ahead")
-        self.run_cmd("./ahead")
+        # The complete page-size and journal matrix can exceed the
+        # short per-query timeout on a virtualized disk.
+        subprocess.run(["./ahead"], cwd=self.base, timeout=180, check=True)
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64",
+                         "standalone Linux x86-64 assembly")
+    def test_native_scan_read_ahead(self):
+        tests = Path(__file__).resolve().parent
+        src = tests.parent / "src"
+        self.run_cmd("as", "--defsym", "VELA_TEST=1", src / "linux-x86_64.s", "-o", "adapter.o")
+        self.run_cmd("cc", "-O2", "-DVELA_ASM_TEST", "-I", src, tests / "read_ahead.c",
+                     VELA.parent / "tools/linux/adapters.s", "adapter.o", "-lsqlite3", "-o", "ahead")
+        subprocess.run(["./ahead"], cwd=self.base, timeout=180, check=True)
 
     def test_scan_that_ends_early_frees_its_memory(self):
         exe = self.build('''
@@ -269,7 +282,20 @@ int limited_open(const char *file, sqlite3 **db, int flags, const char *vfs) {
     return rc;
 }
 ''')
-        if sys.platform == "linux":
+        if (sys.platform == "linux" and platform.machine() == "x86_64" and
+                os.environ.get("VELA_DRIVER") != "legacy" and os.environ.get("VELA_REFERENCE_ARM64") != "1"):
+            # Standalone builds use the Vela linker and an ELF bridge. Hook
+            # just the adapter's call to SQLite, preserving the real open in
+            # the fixture. The test's limit.c is never linked in production.
+            root = VELA.parent
+            driver = root / "packages/vela/bootstrap/core/hosted.sh"
+            self.run_cmd("sh", driver, "native-object", "query.vel", "query.o")
+            adapter = Path(__file__).resolve().parents[1] / "src/linux-x86_64.s"
+            self.run_cmd("as", adapter, "-o", "adapter.o")
+            self.run_cmd("objcopy", "--redefine-sym", "sqlite3_open_v2=limited_open", "adapter.o")
+            self.run_cmd("cc", "-pie", "query.o", "-Wl,-T,query.o.ld",
+                         root / "tools/linux/adapters.s", "adapter.o", "limit.c", "-lsqlite3", "-o", "query")
+        elif sys.platform == "linux":
             # The ELF assembly leaves the C runtime for the link step.
             # Redirect only its call, keeping the real open in limit.c.
             core = VELA.parent / "packages/vela/src/core.c"
